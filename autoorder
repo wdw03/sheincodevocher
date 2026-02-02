@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""
+🛒 SHEIN MASTER BOT - Complete Auto Add-to-Cart + Coupon Bot
+Handles size selection, product discovery, and coupon application
+
+Features:
+- Add products to cart with size selection
+- Apply coupon codes automatically
+- Fetch in-stock products from category
+- Check cart status
+- Manual payment redirection
+"""
+
+import json
+import requests
+import urllib3
+import telebot
+from telebot import types
+from pathlib import Path
+import logging
+import time
+import re
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# Configure logging
+logging.basicConfig(
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Bot configuration
+BOT_TOKEN = "8324319037:AAHZzu-PoPbbENxsZADYAPIDMTGxXpNOuhk"
+ADMIN_CHAT_ID = 6054392908
+
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# User session storage
+user_sessions = {}  # Store cookies per user
+user_state = {}     # Store ongoing operations (product_id, coupon, action)
+
+# Available sizes for selection
+SIZES = ["XS", "S", "M", "L", "XL", "XXL", "2XL", "3XL"]
+
+# ==================== COOKIE MANAGEMENT ====================
+
+def load_cookies_file():
+    """Load cookies from file"""
+    try:
+        return json.loads(Path("cookies.json").read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.error(f"Failed to load cookies.json: {e}")
+        return {}
+
+def parse_cookie_string(cookie_str):
+    """Parse cookie string into dict"""
+    cookies = {}
+    for cookie in cookie_str.split(';'):
+        cookie = cookie.strip()
+        if '=' in cookie:
+            k, v = cookie.split('=', 1)
+            cookies[k.strip()] = v.strip()
+    return cookies
+
+def get_user_cookies(chat_id):
+    """Get cookies for user - from session or file"""
+    if chat_id in user_sessions:
+        return user_sessions[chat_id]
+    return load_cookies_file()
+
+# ==================== API HEADERS ====================
+
+def get_rilfnl_headers(access_token):
+    """Headers for RILFNL API (cart operations)"""
+    return {
+        "Host": "api.sheinindia.in",
+        "Authorization": f"Bearer {access_token}",
+        "accept": "application/json",
+        "content-type": "application/json",
+        "x-tenant-id": "SHEIN",
+        "sec-ch-ua-platform": '"Android"',
+        "sec-ch-ua": '"Not(A:Brand";v="8", "Chromium";v="144"',
+        "sec-ch-ua-mobile": "?1",
+        "user-agent": "Mozilla/5.0 (Linux; Android 14; 22041216I) AppleWebKit/537.36 Chrome/144.0.7559.59 Mobile Safari/537.36"
+    }
+
+def get_web_headers():
+    """Headers for Web API (coupon, products)"""
+    return {
+        "Host": "www.sheinindia.in",
+        "accept": "application/json",
+        "content-type": "application/json",
+        "x-tenant-id": "SHEIN",
+        "sec-ch-ua-platform": '"Android"',
+        "sec-ch-ua": '"Not(A:Brand";v="8", "Chromium";v="144"',
+        "sec-ch-ua-mobile": "?1",
+        "x-requested-with": "mark.via.gp",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-dest": "empty",
+        "origin": "https://www.sheinindia.in",
+        "referer": "https://www.sheinindia.in/cart?user=old",
+        "user-agent": "Mozilla/5.0 (Linux; Android 14; 22041216I) AppleWebKit/537.36 Chrome/144.0.7559.59 Mobile Safari/537.36",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "en-IN,en-US;q=0.9,en;q=0.8"
+    }
+
+# ==================== CART OPERATIONS ====================
+
+def add_to_cart(product_code, cookies):
+    """
+    Add product to cart using RILFNL API
+    Returns: (success: bool, message: str)
+    """
+    access_token = cookies.get('A')  # Access token (not Refresh)
+    cart_id = cookies.get('C') or cookies.get('M')
+    user_id = cookies.get('uI', 'current').replace('%40', '@')
+    
+    if not access_token:
+        return False, "No access token (A) in cookies"
+    if not cart_id:
+        return False, "No cart ID (C/M) in cookies"
+    
+    headers = get_rilfnl_headers(access_token)
+    url = f"https://api.sheinindia.in/rilfnlwebservices/v2/rilfnl/users/{user_id}/carts/{cart_id}/entries?code={product_code}&qty=1"
+    payload = {"product": {"code": product_code}, "quantity": 1}
+    
+    logger.info(f"Adding to cart: {product_code}")
+    
+    try:
+        resp = requests.post(url, json=payload, headers=headers, verify=False, timeout=15)
+        
+        if resp.status_code in [200, 201]:
+            return True, "Added to cart successfully!"
+        else:
+            try:
+                data = resp.json()
+                errors = data.get('errors', [{}])
+                if errors:
+                    msg = errors[0].get('message', 'Unknown error')
+                else:
+                    msg = data.get('message', 'Request failed')
+                return False, msg
+            except:
+                return False, f"HTTP {resp.status_code}"
+    except requests.exceptions.Timeout:
+        return False, "Request timed out"
+    except Exception as e:
+        logger.error(f"Add to cart error: {e}")
+        return False, str(e)
+
+def clear_cart(cookies):
+    """Clear all items from cart"""
+    access_token = cookies.get('A')
+    cart_id = cookies.get('C') or cookies.get('M')
+    user_id = cookies.get('uI', 'current').replace('%40', '@')
+    
+    if not access_token or not cart_id:
+        return False, "Missing tokens"
+    
+    headers = get_rilfnl_headers(access_token)
+    url = f"https://api.sheinindia.in/rilfnlwebservices/v2/rilfnl/users/{user_id}/carts/{cart_id}"
+    
+    try:
+        resp = requests.delete(url, headers=headers, verify=False, timeout=15)
+        return resp.status_code in [200, 204], "Cart cleared"
+    except:
+        return False, "Failed to clear cart"
+
+# ==================== COUPON OPERATIONS ====================
+
+def apply_coupon(coupon_code, cookies):
+    """
+    Apply coupon using Web API
+    Returns: (success: bool, message: str, details: dict)
+    """
+    headers = get_web_headers()
+    url = "https://www.sheinindia.in/api/cart/apply-voucher"
+    payload = {
+        "voucherId": coupon_code.upper(),
+        "device": {"client_type": "MSITE"}
+    }
+    
+    logger.info(f"Applying coupon: {coupon_code}")
+    
+    try:
+        resp = requests.post(url, json=payload, headers=headers, cookies=cookies, verify=False, timeout=15)
+        
+        if resp.status_code == 200:
+            data = resp.json()
+            applied = data.get('appliedVouchers', [])
+            
+            if applied:
+                v = applied[0]
+                details = {
+                    "code": v.get('code'),
+                    "discount": v.get('appliedValue', {}).get('formattedValue', 'N/A'),
+                    "total": data.get('totalPrice', {}).get('formattedValue', 'N/A'),
+                    "savings": v.get('appliedValue', {}).get('formattedValue', 'N/A')
+                }
+                return True, "Coupon applied!", details
+            elif data.get('potentialVouchers'):
+                pv = data['potentialVouchers'][0]
+                return False, f"Min spend required: {pv.get('description', 'N/A')}", {}
+            else:
+                return False, data.get('message', 'Coupon not applicable'), {}
+        elif resp.status_code == 403:
+            return False, "Blocked by WAF - Refresh your cookies!", {}
+        else:
+            return False, f"Server error: {resp.status_code}", {}
+            
+    except Exception as e:
+        logger.error(f"Coupon error: {e}")
+        return False, str(e), {}
+
+def remove_coupon(cookies):
+    """Remove applied coupon"""
+    headers = get_web_headers()
+    url = "https://www.sheinindia.in/api/cart/remove-voucher"
+    
+    try:
+        resp = requests.post(url, headers=headers, cookies=cookies, verify=False, timeout=15)
+        return resp.status_code == 200
+    except:
+        return False
+
+# ==================== PRODUCT OPERATIONS ====================
+
+def fetch_products_from_category(cookies, page_size=20):
+    """Fetch products from category API"""
+    headers = get_web_headers()
+    url = f"https://www.sheinindia.in/api/category/sverse-5939-37961?fields=SITE&currentPage=0&pageSize={page_size}&format=json&query=%3Arelevance%3Agenderfilter%3AWomen"
+    
+    try:
+        resp = requests.get(url, headers=headers, cookies=cookies, verify=False, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data.get('products', [])
+    except Exception as e:
+        logger.error(f"Fetch products error: {e}")
+    return []
+
+def find_in_stock_products(cookies, count=5):
+    """Find products that are in stock"""
+    products = fetch_products_from_category(cookies, 45)
+    in_stock = []
+    
+    for p in products:
+        stock = p.get('stock', {})
+        if stock.get('stockLevel', 0) > 0 or stock.get('stockLevelStatus') == 'inStock':
+            in_stock.append({
+                'code': p.get('code'),
+                'name': p.get('name', 'Unknown')[:40],
+                'price': p.get('price', {}).get('formattedValue', 'N/A'),
+                'stock': stock.get('stockLevel', 'N/A')
+            })
+            if len(in_stock) >= count:
+                break
+    
+    return in_stock
+
+def fetch_available_sizes(product_id, cookies):
+    """
+    Fetch available sizes for a product using RILFNL sizeVariants API
+    Returns: list of dicts with {code, size, stock}
+    """
+    # Get access token for RILFNL API
+    access_token = cookies.get('A', '')
+    
+    headers = {
+        "Host": "api.sheinindia.in",
+        "Authorization": f"Bearer {access_token}",
+        "accept": "application/json",
+        "x-tenant-id": "SHEIN",
+        "user-agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/144.0.7559.59 Mobile Safari/537.36"
+    }
+    
+    url = f"https://api.sheinindia.in/rilfnlwebservices/v2/rilfnl/products/sizeVariants/{product_id}"
+    
+    logger.info(f"Fetching sizes for: {product_id}")
+    
+    try:
+        resp = requests.get(url, headers=headers, verify=False, timeout=15)
+        
+        if resp.status_code != 200:
+            logger.error(f"Size API error: {resp.status_code}")
+            return []
+        
+        data = resp.json()
+        sizes = []
+        
+        # Helper function to extract size from variantOptionQualifiers
+        def get_size_from_qualifiers(qualifiers):
+            for q in qualifiers:
+                if q.get('qualifier') == 'size':
+                    return q.get('value', '')
+            return None
+        
+        # Check baseOptions first (main source for size variants)
+        for bo in data.get('baseOptions', []):
+            variant_type = bo.get('variantType', '')
+            
+            # Only process size variants, skip color variants
+            if 'Size' in variant_type or 'size' in variant_type.lower():
+                for opt in bo.get('options', []):
+                    code = opt.get('code', '')
+                    stock = opt.get('stock', {})
+                    stock_level = stock.get('stockLevel', 0)
+                    
+                    # Only include if in stock
+                    if stock_level > 0:
+                        qualifiers = opt.get('variantOptionQualifiers', [])
+                        size_name = get_size_from_qualifiers(qualifiers)
+                        
+                        if size_name:
+                            sizes.append({
+                                'code': code,
+                                'size': size_name.upper(),
+                                'stock': stock_level
+                            })
+                            logger.info(f"Found in-stock size: {size_name} (code: {code}, stock: {stock_level})")
+        
+        # Fallback: check variantOptions if baseOptions didn't work
+        if not sizes:
+            variants = data.get('variantOptions', [])
+            for v in variants:
+                stock = v.get('stock', {})
+                stock_status = stock.get('stockLevelStatus', 'outOfStock')
+                stock_level = stock.get('stockLevel', 0)
+                
+                if stock_level > 0 or stock_status == 'inStock':
+                    # Try to get size from code (e.g., productId_L -> L)
+                    code = v.get('code', '')
+                    size_name = v.get('size') or v.get('displayName')
+                    
+                    if not size_name and '_' in code:
+                        # Extract size from code like "443384417012" -> check qualifiers
+                        qualifiers = v.get('variantOptionQualifiers', [])
+                        size_name = get_size_from_qualifiers(qualifiers)
+                    
+                    if size_name:
+                        sizes.append({
+                            'code': code,
+                            'size': str(size_name).upper(),
+                            'stock': stock_level
+                        })
+        
+        logger.info(f"Found {len(sizes)} available sizes: {[s['size'] for s in sizes]}")
+        return sizes
+        
+    except Exception as e:
+        logger.error(f"Fetch sizes error: {e}")
+        return []
+
+# ==================== CART STATUS ====================
+
+def get_cart_status(cookies):
+    """Get cart status"""
+    headers = get_web_headers()
+    try:
+        resp = requests.get("https://www.sheinindia.in/api/cart/microcart", headers=headers, cookies=cookies, verify=False, timeout=15)
+        if resp.status_code == 200:
+            return resp.json()
+    except:
+        pass
+    return None
+
+# ==================== TELEGRAM HANDLERS ====================
+
+@bot.message_handler(commands=['start'])
+def cmd_start(message):
+    text = """🛒 *SHEIN Master Bot*
+
+*Commands:*
+• `/setcookies` - Set your SHEIN cookies
+• `/buy <product_code> <coupon>` - Add product + apply coupon
+• `/add <product_code>` - Add product to cart
+• `/coupon <code>` - Apply coupon code
+• `/cart` - View cart status
+• `/products` - Find in-stock products
+• `/clear` - Clear cart
+• `/help` - Show this help
+
+*How to use:*
+1️⃣ First set your cookies with `/setcookies`
+2️⃣ Then use `/buy` or `/add` with a product code
+3️⃣ Apply coupon with `/coupon`
+4️⃣ Go to cart and pay!
+
+🔗 *Cart:* https://www.sheinindia.in/cart"""
+    
+    bot.send_message(message.chat.id, text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['help'])
+def cmd_help(message):
+    cmd_start(message)
+
+@bot.message_handler(commands=['setcookies'])
+def cmd_setcookies(message):
+    text = """🍪 *How to Set Cookies:*
+
+1️⃣ Open SHEIN in Via Browser/Chrome
+2️⃣ Login to your account
+3️⃣ Open Network tab / Copy cookies
+4️⃣ Send the full cookie string here
+
+*Required cookies:*
+`R=...` (Refresh Token)
+`A=...` (Access Token)
+`C=...` or `M=...` (Cart ID)
+`uI=...` (User ID)
+
+Just paste the entire cookie string in this chat!"""
+    
+    bot.send_message(message.chat.id, text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['cart'])
+def cmd_cart(message):
+    cookies = get_user_cookies(message.chat.id)
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ No cookies found! Use /setcookies first.")
+        return
+    
+    cart = get_cart_status(cookies)
+    if cart:
+        items = cart.get('entries', [])
+        items_text = ""
+        for i, item in enumerate(items[:5], 1):
+            p = item.get('product', {})
+            items_text += f"\n{i}. {p.get('name', 'Item')[:30]}"
+        
+        text = f"""🛒 *Cart Status*
+
+📦 *Items:* {cart.get('totalItems', 0)}{items_text}
+
+💰 *Subtotal:* {cart.get('subTotal', {}).get('formattedValue', 'N/A')}
+🎟️ *Discount:* {cart.get('totalDiscounts', {}).get('formattedValue', '₹0')}
+💵 *Total:* {cart.get('totalPrice', {}).get('formattedValue', 'N/A')}
+
+🔗 [Open Cart](https://www.sheinindia.in/cart)"""
+        bot.send_message(message.chat.id, text, parse_mode='Markdown')
+    else:
+        bot.send_message(message.chat.id, "❌ Failed to get cart. Try refreshing cookies.")
+
+@bot.message_handler(commands=['products'])
+def cmd_products(message):
+    cookies = get_user_cookies(message.chat.id)
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ Set cookies first with /setcookies")
+        return
+    
+    wait = bot.send_message(message.chat.id, "🔍 Finding in-stock products...")
+    
+    products = find_in_stock_products(cookies, 10)
+    
+    if products:
+        text = "📦 *In-Stock Products:*\n\n"
+        for p in products:
+            text += f"• `{p['code']}`\n  {p['name']}\n  Price: {p['price']}\n\n"
+        text += "\n*Usage:* `/add <code>` to add to cart"
+        bot.edit_message_text(text, chat_id=message.chat.id, message_id=wait.message_id, parse_mode='Markdown')
+    else:
+        bot.edit_message_text("❌ No products found", chat_id=message.chat.id, message_id=wait.message_id)
+
+@bot.message_handler(commands=['clear'])
+def cmd_clear(message):
+    cookies = get_user_cookies(message.chat.id)
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ Set cookies first!")
+        return
+    
+    success, msg = clear_cart(cookies)
+    bot.send_message(message.chat.id, f"{'✅' if success else '❌'} {msg}")
+
+@bot.message_handler(commands=['coupon'])
+def cmd_coupon(message):
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "Usage: `/coupon <code>`\nExample: `/coupon SVC8E1PDLSLBVMF`", parse_mode='Markdown')
+        return
+    
+    coupon = parts[1].strip().upper()
+    cookies = get_user_cookies(message.chat.id)
+    
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ Set cookies first with /setcookies")
+        return
+    
+    wait = bot.send_message(message.chat.id, f"🎟️ Applying coupon: `{coupon}`...", parse_mode='Markdown')
+    
+    success, msg, details = apply_coupon(coupon, cookies)
+    
+    if success:
+        result = f"""✅ *Coupon Applied!*
+
+🎟️ *Code:* `{details.get('code', coupon)}`
+💰 *Discount:* {details.get('discount', 'N/A')}
+💵 *Total:* {details.get('total', 'N/A')}
+
+🔗 [Pay Now](https://www.sheinindia.in/cart)"""
+    else:
+        result = f"❌ *Failed:* {msg}"
+    
+    bot.edit_message_text(result, chat_id=message.chat.id, message_id=wait.message_id, parse_mode='Markdown')
+
+@bot.message_handler(commands=['add'])
+def cmd_add(message):
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "Usage: `/add <product_code> [coupon]`\nExample: `/add 443386555 SVC8E1PDLSLBVMF`", parse_mode='Markdown')
+        return
+    
+    product_code = parts[1].strip()
+    # Remove any color suffix if present
+    if '_' in product_code:
+        product_code = product_code.split('_')[0]
+    
+    # Check for optional coupon
+    coupon = ""
+    if len(parts) > 2:
+        coupon = parts[2].strip().upper()
+    
+    cookies = get_user_cookies(message.chat.id)
+    
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ Set cookies first with /setcookies")
+        return
+    
+    # Show loading message
+    wait = bot.send_message(message.chat.id, f"🔄 Fetching available sizes for `{product_code}`...", parse_mode='Markdown')
+    
+    # Fetch available sizes from API
+    available_sizes = fetch_available_sizes(product_code, cookies)
+    
+    if not available_sizes:
+        bot.edit_message_text(
+            f"❌ *No sizes available*\n\nProduct `{product_code}` might be out of stock or invalid.",
+            chat_id=message.chat.id,
+            message_id=wait.message_id,
+            parse_mode='Markdown'
+        )
+        return
+    
+    # Store state with size mapping for callback
+    size_map = {s['size']: s['code'] for s in available_sizes}
+    user_state[message.chat.id] = {
+        "action": "add",
+        "product_id": product_code,
+        "coupon": coupon,
+        "size_map": size_map  # Map size name to variant code
+    }
+    
+    # Create size selection buttons (only available sizes)
+    markup = types.InlineKeyboardMarkup(row_width=4)
+    buttons = []
+    for s in available_sizes:
+        label = f"{s['size']} ✅" if s.get('stock', 0) > 0 else s['size']
+        buttons.append(types.InlineKeyboardButton(label, callback_data=f"sz:{s['size']}"))
+    markup.add(*buttons)
+    markup.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel"))
+    
+    sizes_text = ", ".join([s['size'] for s in available_sizes])
+    
+    msg_text = f"📦 *Product:* `{product_code}`\n\n📏 *Available Sizes:*\n{sizes_text}\n\n👇 *Select Size:*"
+    if coupon:
+        msg_text = f"📦 *Product:* `{product_code}`\n🎟️ *Coupon:* `{coupon}`\n\n📏 *Available Sizes:*\n{sizes_text}\n\n👇 *Select Size:*"
+
+    bot.edit_message_text(
+        msg_text,
+        chat_id=message.chat.id,
+        message_id=wait.message_id,
+        reply_markup=markup,
+        parse_mode='Markdown'
+    )
+
+@bot.message_handler(commands=['buy'])
+def cmd_buy(message):
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.send_message(message.chat.id, "Usage: `/buy <product_code> <coupon>`\nExample: `/buy 443386555 SVC8E1PDLSLBVMF`", parse_mode='Markdown')
+        return
+    
+    product_code = parts[1].strip()
+    # Remove any color suffix if present
+    if '_' in product_code:
+        product_code = product_code.split('_')[0]
+    
+    coupon = parts[2].strip().upper()
+    
+    cookies = get_user_cookies(message.chat.id)
+    
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ Set cookies first with /setcookies")
+        return
+    
+    # Show loading message
+    wait = bot.send_message(message.chat.id, f"🔄 Fetching available sizes for `{product_code}`...", parse_mode='Markdown')
+    
+    # Fetch available sizes from API
+    available_sizes = fetch_available_sizes(product_code, cookies)
+    
+    if not available_sizes:
+        bot.edit_message_text(
+            f"❌ *No sizes available*\n\nProduct `{product_code}` might be out of stock or invalid.",
+            chat_id=message.chat.id,
+            message_id=wait.message_id,
+            parse_mode='Markdown'
+        )
+        return
+    
+    # Store state with size mapping
+    size_map = {s['size']: s['code'] for s in available_sizes}
+    user_state[message.chat.id] = {
+        "action": "buy",
+        "product_id": product_code,
+        "coupon": coupon,
+        "size_map": size_map
+    }
+    
+    # Create size selection buttons (only available sizes)
+    markup = types.InlineKeyboardMarkup(row_width=4)
+    buttons = []
+    for s in available_sizes:
+        label = f"{s['size']} ✅" if s.get('stock', 0) > 0 else s['size']
+        buttons.append(types.InlineKeyboardButton(label, callback_data=f"sz:{s['size']}"))
+    markup.add(*buttons)
+    markup.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel"))
+    
+    sizes_text = ", ".join([s['size'] for s in available_sizes])
+    
+    bot.edit_message_text(
+        f"📦 *Product:* `{product_code}`\n🎟️ *Coupon:* `{coupon}`\n\n📏 *Available Sizes:*\n{sizes_text}\n\n👇 *Select Size:*",
+        chat_id=message.chat.id,
+        message_id=wait.message_id,
+        reply_markup=markup,
+        parse_mode='Markdown'
+    )
+
+@bot.message_handler(commands=['health', 'status'])
+def cmd_health(message):
+    """Check cookie health and bot status"""
+    cookies = get_user_cookies(message.chat.id)
+    
+    if not cookies:
+        bot.send_message(message.chat.id, "❌ *No cookies set!*\nUse /setcookies to login.", parse_mode='Markdown')
+        return
+
+    msg = bot.send_message(message.chat.id, "🔄 Checking cookie health...", parse_mode='Markdown')
+    
+    # Check important keys
+    keys = ['R', 'A', 'C', 'uI']
+    missing = [k for k in keys if k not in cookies]
+    
+    token_status = "✅ Present" if 'R' in cookies else "❌ Missing"
+    cart_status = "✅ Present" if 'C' in cookies or 'M' in cookies else "❌ Missing"
+    
+    # Verify via API call
+    api_ok = False
+    api_msg = ""
+    try:
+        headers = get_web_headers()
+        r = requests.get("https://www.sheinindia.in/api/user/info", headers=headers, cookies=cookies, verify=False, timeout=10)
+        if r.status_code == 200:
+            api_ok = True
+            api_msg = "✅ Active & Valid"
+        elif r.status_code == 401 or r.status_code == 403:
+            api_msg = "❌ Expired / Invalid"
+        else:
+            api_msg = f"⚠️ Unknown ({r.status_code})"
+    except Exception as e:
+        api_msg = "⚠️ Connection Error"
+
+    status_text = f"""🏥 *Bot Health Status*
+
+🍪 *Cookies:*
+• Token (R): {token_status}
+• Cart ID: {cart_status}
+• Total Keys: {len(cookies)}
+
+🔌 *Connection:*
+• API Status: {api_msg}
+
+🛠️ *Commands:*
+/add - Add product (with coupon)
+/buy - Buy product
+/cart - View cart
+/clear - Clear cart
+"""
+    bot.edit_message_text(status_text, chat_id=message.chat.id, message_id=msg.message_id, parse_mode='Markdown')
+
+# ==================== CALLBACK HANDLERS ====================
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('sz:'))
+def handle_size_selection(call):
+    """Handle size button click"""
+    size = call.data.split(':')[1]
+    # Remove checkmark if present
+    size = size.replace(' ✅', '').strip()
+    chat_id = call.message.chat.id
+    
+    if chat_id not in user_state:
+        bot.answer_callback_query(call.id, "⚠️ Session expired! Use /add or /buy again.")
+        return
+    
+    state = user_state[chat_id]
+    product_id = state['product_id']
+    coupon = state.get('coupon', '')
+    size_map = state.get('size_map', {})
+    
+    cookies = get_user_cookies(chat_id)
+    if not cookies:
+        bot.answer_callback_query(call.id, "No cookies found!")
+        return
+    
+    # Get the correct variant code from size_map
+    variant_code = size_map.get(size)
+    
+    if not variant_code:
+        # Fallback: try constructing SKU
+        variant_code = f"{product_id}_{size}"
+        logger.warning(f"Size map missing for {size}, using fallback: {variant_code}")
+    
+    # Update message to show processing
+    bot.edit_message_text(
+        f"🔄 *Processing...*\n\n📦 Product: `{product_id}`\n📏 Size: {size}",
+        chat_id=chat_id,
+        message_id=call.message.message_id,
+        parse_mode='Markdown'
+    )
+    
+    # Add to cart using the variant code directly
+    logger.info(f"Adding variant code: {variant_code}")
+    add_success, add_error = add_to_cart(variant_code, cookies)
+    
+    if not add_success:
+        bot.edit_message_text(
+            f"❌ *Add Failed*\n\nError: {add_error}\n\n💡 Try a different size or product",
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            parse_mode='Markdown'
+        )
+        del user_state[chat_id]
+        bot.answer_callback_query(call.id)
+        return
+    
+    # If no coupon, just show success
+    if not coupon:
+        bot.edit_message_text(
+            f"✅ *Added to Cart!*\n\n📦 Product: `{product_id}`\n📏 Size: {size}\n\n🔗 [View Cart](https://www.sheinindia.in/cart)",
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            parse_mode='Markdown'
+        )
+        del user_state[chat_id]
+        bot.answer_callback_query(call.id, "✅ Added!")
+        return
+    
+    # Apply coupon if exists
+    coupon_ok, coupon_msg, details = apply_coupon(coupon, cookies)
+    
+    if coupon_ok:
+        result = f"""✅ *SUCCESS!*
+
+📦 Product added (Size: {size})
+🎟️ Coupon applied!
+
+💰 *Discount:* {details.get('discount', 'N/A')}
+💵 *Total to Pay:* {details.get('total', 'N/A')}
+
+🔗 [Pay Now](https://www.sheinindia.in/cart)"""
+    else:
+        result = f"""⚠️ *Partial Success*
+
+📦 ✅ Product added (Size: {size})
+🎟️ ❌ Coupon: {coupon_msg}
+
+🔗 [View Cart](https://www.sheinindia.in/cart)"""
+    
+    bot.edit_message_text(
+        result,
+        chat_id=chat_id,
+        message_id=call.message.message_id,
+        parse_mode='Markdown'
+    )
+    
+    del user_state[chat_id]
+    bot.answer_callback_query(call.id, "✅ Done!")
+
+@bot.callback_query_handler(func=lambda call: call.data == 'cancel')
+def handle_cancel(call):
+    """Handle cancel button"""
+    chat_id = call.message.chat.id
+    if chat_id in user_state:
+        del user_state[chat_id]
+    
+    bot.edit_message_text("❌ *Cancelled*", chat_id=chat_id, message_id=call.message.message_id, parse_mode='Markdown')
+    bot.answer_callback_query(call.id)
+
+# Handle cookie string from user
+@bot.message_handler(func=lambda m: True)
+def handle_message(message):
+    text = message.text.strip()
+    chat_id = message.chat.id
+    
+    # Check if it looks like a cookie string
+    if any(x in text for x in ['R=', 'A=', 'uI=']) and (';' in text or 'ak_bmsc' in text):
+        # Parse and save cookies
+        cookies = parse_cookie_string(text)
+        
+        # Validate required cookies
+        required = ['R', 'A', 'uI']
+        has_cart = 'C' in cookies or 'M' in cookies
+        has_required = all(k in cookies for k in required)
+        
+        if has_required and has_cart:
+            user_sessions[chat_id] = cookies
+            
+            # Show summary
+            user_email = cookies.get('uI', 'N/A').replace('%40', '@')
+            cart_id = cookies.get('C') or cookies.get('M')
+            
+            bot.send_message(
+                chat_id,
+                f"""✅ *Cookies Saved!*
+
+📧 *User:* {user_email}
+🛒 *Cart ID:* `{cart_id}`
+
+You can now use:
+• `/add <product_code>` - Add product
+• `/coupon <code>` - Apply coupon
+• `/buy <product> <coupon>` - Both at once
+• `/products` - Find in-stock items""",
+                parse_mode='Markdown'
+            )
+        else:
+            missing = []
+            if not has_cart:
+                missing.append("C or M (Cart ID)")
+            for k in required:
+                if k not in cookies:
+                    missing.append(k)
+            
+            bot.send_message(
+                chat_id,
+                f"❌ *Invalid cookies!*\n\nMissing: {', '.join(missing)}\n\nPlease copy the complete cookie string from browser.",
+                parse_mode='Markdown'
+            )
+    else:
+        # Not a recognizable command or cookie
+        bot.send_message(chat_id, "❓ Unknown command.\n\nUse /help to see available commands.")
+
+# ==================== MAIN ====================
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("🛒 SHEIN MASTER BOT")
+    print("=" * 60)
+    
+    # Load cookies from file if available
+    cookies = load_cookies_file()
+    if cookies:
+        print(f"✅ Cookies loaded from cookies.json")
+        print(f"📧 User: {cookies.get('uI', 'N/A').replace('%40', '@')}")
+        print(f"🛒 Cart: {cookies.get('C') or cookies.get('M')}")
+    else:
+        print("⚠️ No cookies.json found - users must /setcookies")
+    
+    print("=" * 60)
+    print("Bot is running... Press Ctrl+C to stop")
+    print("=" * 60)
+    
+    try:
+        bot.infinity_polling(timeout=60, long_polling_timeout=60)
+    except KeyboardInterrupt:
+        print("\n👋 Bot stopped.")
+    except Exception as e:
+        print(f"❌ Bot error: {e}")
